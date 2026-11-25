@@ -1,0 +1,11 @@
+{
+  "name": "上岗流程",
+  "stages": [
+    { "id": "prepare", "name": "配置环境", "feature": "environment", "commands": ["build", "doctor"] },
+    { "id": "coach", "name": "带教", "feature": "coaching", "commands": ["train", "observe", "resume", "candidate"] },
+    { "id": "evaluate", "name": "上岗验收", "feature": "evaluation", "commands": ["evaluate", "verdict"], "on_fail": "coach" },
+    { "id": "freeze", "name": "正式冻结", "feature": "versions", "commands": ["freeze"] },
+    { "id": "migrate", "name": "迁移验收", "feature": "versions", "commands": ["export", "import", "run"] },
+    { "id": "dispatch", "name": "上岗派活", "feature": "dispatch", "commands": ["activate", "run", "status"] }
+  ]
+}

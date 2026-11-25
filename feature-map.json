@@ -1,0 +1,41 @@
+{
+  "name": "Practicum",
+  "features": {
+    "environment": {
+      "name": "运行环境",
+      "features": {
+        "project_config": { "name": "项目配置" },
+        "workspace_isolation": { "name": "工作区隔离" }
+      }
+    },
+    "coaching": {
+      "name": "带教",
+      "features": {
+        "student_session": { "name": "学生会话" },
+        "candidate": { "name": "候选位置" }
+      }
+    },
+    "evaluation": {
+      "name": "验收",
+      "features": {
+        "trial": { "name": "独立试跑" },
+        "verdict": { "name": "验收结论" }
+      }
+    },
+    "versions": {
+      "name": "版本",
+      "features": {
+        "freeze": { "name": "正式冻结" },
+        "migration": { "name": "迁移" }
+      }
+    },
+    "dispatch": {
+      "name": "派活",
+      "features": {
+        "active_version": { "name": "岗位版本" },
+        "task": { "name": "独立任务" },
+        "run_record": { "name": "运行记录" }
+      }
+    }
+  }
+}

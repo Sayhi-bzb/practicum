@@ -1,8 +1,19 @@
 {
-  "name": "agent-training-lab",
+  "name": "practicum",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=24" },
-  "scripts": { "test": "node --test" },
-  "bin": { "agent-lab": "bin/lab.mjs" }
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "bin": {
+    "practicum": "bin/practicum.mjs",
+    "agent-lab": "bin/lab.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "commander": "15.0.0"
+  }
 }

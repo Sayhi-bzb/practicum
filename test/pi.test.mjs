@@ -62,11 +62,19 @@ test('native Pi resumes training and launches from the formally frozen candidate
       '--no-approve', '--tools', 'read,bash,edit,write', '--system-prompt', 'Fixture.', '--model', 'local-fixture/fixture',
       '--session-dir', sessionDir, '--session-id', id];
     if (fork) args.push('--fork', fork);
-    const child = exec(pi, [...args, '--print', '--', prompt], {
+    const mode = fork ? ['--mode', 'json'] : ['--print'];
+    const child = exec(pi, [...args, ...mode, '--', prompt], {
       cwd: root, timeout: 20000, env: { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: agent },
     });
     child.child.stdin.end();
-    await child;
+    const { stdout } = await child;
+    if (fork) {
+      const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+      const final = events.findLast(event => event.type === 'message_end' && event.message.role === 'assistant');
+      assert.equal(final.message.stopReason, 'stop');
+      assert.equal(final.message.provider, 'local-fixture');
+      assert.notEqual(events.findLast(event => event.type === 'agent_settled').aborted, true);
+    }
     const files = (await readdir(sessionDir)).filter(file => file.endsWith('.jsonl'));
     assert.equal(files.length, 1);
     const session = parseSession(await readFile(path.join(sessionDir, files[0]), 'utf8'));
@@ -75,7 +83,7 @@ test('native Pi resumes training and launches from the formally frozen candidate
   }
 
   const original = await launch('training', 'This is a training example.');
-  const snapshot = selectBranch(original, original.entries.at(-1).id);
+  const snapshot = await selectBranch(original, original.entries.at(-1).id);
   const checkpoint = path.join(root, 'checkpoint.jsonl');
   await writeFile(checkpoint, snapshot, { mode: 0o400 });
   const first = await launch('first', 'This is task one.', checkpoint);
@@ -95,7 +103,7 @@ test('native Pi resumes training and launches from the formally frozen candidate
   assert.equal(resumed.file, original.file);
   assert.equal(requests.length, 5);
   assert.deepEqual(requests[3].messages.slice(0, -1), requests[1].messages.slice(0, -1));
-  const cli = new URL('../bin/lab.mjs', import.meta.url);
+  const cli = new URL('../bin/practicum.mjs', import.meta.url);
   const { stdout } = await exec(process.execPath, [cli.pathname, 'observe', '--session', resumed.file]);
   const observed = JSON.parse(stdout);
   assert.equal(observed.status, 'complete');

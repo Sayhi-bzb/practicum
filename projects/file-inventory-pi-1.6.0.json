@@ -1,0 +1,12 @@
+{
+  "image": "localhost/agent-training-lab-base:pi-1.6.0",
+  "model": "deepseek/deepseek-v4-pro",
+  "workdir": "/work/task",
+  "taskPath": "/work/task",
+  "sharedPath": "/work/shared",
+  "requiredFiles": ["input.txt"],
+  "credentials": ["DEEPSEEK_API_KEY"],
+  "tools": ["read", "write"],
+  "skills": [],
+  "systemPrompt": "You maintain file inventories. Read input.txt in the current task and write inventory.txt with one filename per line."
+}

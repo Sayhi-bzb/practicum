@@ -7,9 +7,37 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { measureSession, observeTurn, parseSession, selectBranch } from '../lib/session.mjs';
 
-const cli = fileURLToPath(new URL('../bin/lab.mjs', import.meta.url));
+const cli = fileURLToPath(new URL('../bin/practicum.mjs', import.meta.url));
 
-test('a frozen snapshot contains the selected ancestry and excludes other branches', () => {
+test('CLI generates command help and rejects invalid options before dispatch', () => {
+  const run = (args, entry = cli) => spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8' });
+  const legacy = fileURLToPath(new URL('../bin/lab.mjs', import.meta.url));
+  const mainHelp = run([]);
+  assert.equal(mainHelp.status, 0, mainHelp.stderr);
+  assert.match(mainHelp.stdout, /Commands:/);
+  assert.match(mainHelp.stdout, /freeze/);
+
+  const freezeHelp = run(['freeze', '--help'], legacy);
+  assert.equal(freezeHelp.status, 0, freezeHelp.stderr);
+  assert.match(freezeHelp.stdout, /Usage: practicum freeze/);
+  assert.match(freezeHelp.stdout, /--verdict <file>/);
+  assert.doesNotMatch(freezeHelp.stdout, /Commands:/);
+
+  for (const [args, diagnostic] of [
+    [['observe'], /--session/],
+    [['import', '--bundle', '   '], /nonempty/],
+    [['features', '--state', 'other'], /unknown option/],
+    [['run'], /Pass exactly one of --role and --name/],
+    [['run', '--role', 'editor', '--name', 'v1'], /Pass exactly one of --role and --name/],
+  ]) {
+    const result = run(args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, diagnostic);
+  }
+});
+
+test('a frozen snapshot preserves the original header and exact approved branch bytes', async () => {
   const header = { type: 'session', version: 3, id: 'training' };
   const entry = (id, parentId, role, content) => ({
     type: 'message', id, parentId, message: { role, content, ...(role === 'assistant' ? { stopReason: 'stop' } : {}) },
@@ -22,12 +50,16 @@ test('a frozen snapshot contains the selected ancestry and excludes other branch
     entry('done', 'accepted', 'assistant', 'Ready for new articles'),
     entry('later', 'done', 'user', 'Do not freeze this task'),
   ];
-  const snapshot = parseSession(selectBranch({ header, entries }, 'done'));
-  assert.deepEqual(snapshot.entries.map(item => item.id), ['start', 'initial', 'accepted', 'done']);
-  assert.throws(() => selectBranch({ header, entries }, 'later'), /completed assistant/);
+  const snapshot = await selectBranch({ header, entries }, 'done');
+  const expected = [header, ...[0, 1, 3, 4].map(index => entries[index])].map(JSON.stringify).join('\n') + '\n';
+  assert.equal(snapshot, expected);
+  await assert.rejects(selectBranch({ header, entries }, 'later'), /completed assistant/);
+  await assert.rejects(selectBranch({ header, entries: [...entries, entries[0]] }, 'done'), /duplicate entry IDs/);
+  const orphan = { ...entries[4], parentId: 'missing' };
+  await assert.rejects(selectBranch({ header, entries: [orphan] }, 'done'), /missing a parent/);
 });
 
-test('observe follows the selected branch and includes visible tool interactions', () => {
+test('observe follows the selected branch and includes visible tool interactions', async () => {
   const header = { type: 'session', version: 3, id: 'training' };
   const message = (id, parentId, role, content, properties = {}) =>
     ({ type: 'message', id, parentId, message: { role, content, ...properties } });
@@ -48,9 +80,10 @@ test('observe follows the selected branch and includes visible tool interactions
   ];
   const text = [header, ...entries].map(row => JSON.stringify(row)).join('\n');
   const source = parseSession(text + '\n{"type":', { live: true });
-  assert.equal(observeTurn(source).status, 'pending');
-  assert.equal(observeTurn(source).previous_turn, 'teacher');
-  const turn = observeTurn(source, 'teacher');
+  const pending = await observeTurn(source);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.previous_turn, 'teacher');
+  const turn = await observeTurn(source, 'teacher');
   assert.equal(turn.candidate_entry, 'final');
   assert.deepEqual(turn.events.map(event => event.entry), ['teacher', 'tool', 'result', 'final']);
   assert.deepEqual(turn.events[1].content[0], { type: 'tool_call', id: 'call', name: 'read', arguments: { path: 'source.md' } });
@@ -58,14 +91,81 @@ test('observe follows the selected branch and includes visible tool interactions
   assert.deepEqual(turn.events[3].content, [{ type: 'text', text: 'Visible answer' }]);
 });
 
-test('metrics report provider usage and preserve missing costs as null', () => {
-  const report = measureSession({ header: { id: 'one' }, entries: [
-    { id: 'a', message: { role: 'assistant', model: 'fixture', usage: { input: 31, output: 8, cacheRead: 12, cost: { total: 0.02 } } } },
-    { id: 'b', message: { role: 'assistant', model: 'fixture', usage: { input: 19, output: 4 } } },
+test('observe exposes short views and opens evidence within a pinned turn', async t => {
+  const folder = await mkdtemp(path.join(os.tmpdir(), 'practicum-observe-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const log = path.join(folder, 'session.jsonl');
+  const message = (id, parentId, role, content, properties = {}) =>
+    ({ type: 'message', id, parentId, message: { role, content, ...properties } });
+  const records = [
+    { type: 'session', version: 3, id: 'training' },
+    message('teacher', null, 'user', 'Revise c0034.\nExtra training details'),
+    message('exec', 'teacher', 'assistant', [
+      { type: 'toolCall', id: 'call', name: 'bash', arguments: {
+        command: 'relay edit --unit c0034 --field interpretation\nHidden edit payload',
+      } },
+    ], { stopReason: 'toolUse' }),
+    message('result', 'exec', 'toolResult', 'Opening\nRelevant evidence\nUnrelated article body',
+      { toolCallId: 'call', toolName: 'bash', isError: false }),
+    message('done', 'result', 'assistant', 'Updated c0034.\nAdditional final remarks', { stopReason: 'stop' }),
+    message('next', 'done', 'user', 'Review another unit.'),
+  ];
+  await writeFile(log, records.map(record => JSON.stringify(record)).join('\n') + '\n');
+  const run = (...args) => spawnSync(process.execPath, [cli, 'observe', '--session', log, ...args], { encoding: 'utf8' });
+  const json = (...args) => {
+    const result = run(...args);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+
+  const overview = json('--turn', 'teacher', '--view', 'overview');
+  assert.equal(overview.leaf, 'done');
+  assert.equal(overview.instruction.preview, 'Revise c0034.');
+  assert.equal(overview.reply.truncated, true);
+  assert.deepEqual(overview.calls, [{ entry: 'exec:1', tool: 'bash', result_entry: 'result', is_error: false }]);
+  assert.doesNotMatch(JSON.stringify(overview), /Hidden edit payload|Unrelated article body|Extra training details/);
+
+  const pin = ['--turn', overview.leaf];
+  const { calls } = json(...pin, '--view', 'calls');
+  assert.deepEqual(calls[0].command, { preview: 'relay edit --unit c0034 --field interpretation', truncated: true });
+  assert.doesNotMatch(JSON.stringify(calls), /Hidden edit payload|Unrelated article body/);
+  assert.match(json(...pin, '--entry', calls[0].entry).text, /Hidden edit payload/);
+
+  const evidence = json(...pin, '--entry', calls[0].result_entry, '--lines', '2:2');
+  assert.equal(evidence.text, 'Relevant evidence');
+  assert.equal(evidence.total_lines, 3);
+  assert.equal(evidence.more, true);
+  assert.equal(json(...pin, '--view', 'reply').reply.text, 'Updated c0034.\nAdditional final remarks');
+  assert.equal(json('--view', 'reply').reply, null);
+  assert.equal(json(...pin).events.length, 4);
+  assert.match(run('--entry', 'result').stderr, /selected turn/);
+  assert.match(run(...pin, '--entry', 'result', '--lines', '3:1').stderr, /positive inclusive line range/);
+  assert.match(run(...pin, '--lines', '1:2').stderr, /Pass --entry/);
+  assert.match(run(...pin, '--entry', 'result', '--view', 'overview').stderr, /cannot be used/);
+});
+
+test('metrics report only costs marked as provider-billed', () => {
+  const header = { id: 'one' };
+  const billed = [
+    { id: 'a', message: { role: 'assistant', usage: {
+      input: 31, output: 8, cacheRead: 12, cost: { total: 0.02, totalFromProvider: true },
+    } } },
+    { id: 'b', type: 'usage', usage: { cost: { total: 0, totalFromProvider: true } } },
+  ];
+  const complete = measureSession({ header, entries: billed });
+  assert.equal(complete.reported_cost, 0.02);
+  assert.deepEqual(complete.requests.map(request => request.reported_cost), [0.02, 0]);
+
+  const report = measureSession({ header, entries: [...billed,
+    { id: 'c', message: { role: 'assistant', usage: {
+      input: 19, output: 4, cost: { total: 0.01, totalFromProvider: false },
+    } } },
+    { id: 'd', type: 'usage', usage: { cost: { total: 0.03 } } },
+    { id: 'e', type: 'usage', usage: {} },
   ] });
   assert.deepEqual(report.tokens, { input: 50, output: 12, cache_read: 12, cache_write: 0 });
+  assert.deepEqual(report.requests.map(request => request.reported_cost), [0.02, 0, null, null, null]);
   assert.equal(report.reported_cost, null);
-  assert.equal(report.requests.length, 2);
 });
 
 test('launcher evaluates, freezes and transfers only the approved training branch', async t => {
@@ -80,7 +180,14 @@ const path = require('node:path');
 const a = process.argv.slice(2);
 const store = process.env.LAB_TEST_STORE;
 const installed = store ? (fs.existsSync(store) && fs.readFileSync(store, 'utf8')) : process.env.LAB_TEST_IMAGE;
+if (a[0] === 'info') {
+ console.log(JSON.stringify({host:{arch:'arm64',os:'linux'},version:{Version:'4.9.3'},store:{runRoot:'/tmp/podman'}}));
+ process.exit(0);
+}
 if (a[0] === 'image') {
+ if (a[1] === 'inspect' && !a.includes('--format') && installed) {
+  console.log(JSON.stringify([{Id:installed,Os:'linux',Architecture:'arm64'}])); process.exit(0);
+ }
  if (a[1] === 'exists') process.exit(installed ? 0 : 1);
  if (!installed) process.exit(125);
  console.log(installed); process.exit(0);
@@ -120,10 +227,14 @@ fs.writeFileSync(path.join((volume('/work/article') ?? volume('/work/task'))[0],
 if (prompt?.startsWith('trial')) {
  fs.writeFileSync(path.join(volume('/work/task')[0], 'output.json'), prompt === 'trial good' ? '{"inventory":["item.txt"]}' : 'bad json');
 }
-console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--model'),
+const launch = JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--model'),
  tools:value('--tools'), system:value('--system-prompt'), skill:value('--skill'),
  isolation:['--no-context-files','--no-skills','--no-extensions','--no-approve'].every(flag => a.includes(flag)),
- credentials:a.flatMap((option,i)=>option==='--env'?[a[i+1]]:[]), fork:a.includes('--fork'), interactive:a.includes('--interactive')}));
+ credentials:a.flatMap((option,i)=>option==='--env'?[a[i+1]]:[]), fork:a.includes('--fork'), interactive:a.includes('--interactive')});
+if (a.includes('--mode')) {
+ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:launch}],stopReason:'stop'}}));
+ console.log(JSON.stringify({type:'agent_settled'}));
+} else console.log(launch);
 `, { mode: 0o755 });
   const article = async name => {
     const dir = path.join(home, name);
@@ -145,6 +256,28 @@ console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--
   const start = (command, directory, mode, runState = state) => result([
     command, '--state', runState, '--shared', training, '--article', directory, ...mode,
   ]);
+  const preflight = result(['doctor']);
+  assert.equal(preflight.ok, true);
+  assert.equal(preflight.image.platform, 'linux/arm64');
+  const destination = run(['doctor', '--target', '--platform', 'linux/arm64'], '');
+  assert.equal(destination.status, 0, destination.stderr);
+  assert.equal(JSON.parse(destination.stdout).architecture, 'native');
+  const missingImage = run(['doctor'], '');
+  assert.equal(missingImage.status, 1);
+  assert.match(JSON.parse(missingImage.stdout).problems.join(' '), /Build or load/);
+  const differentArch = run(['doctor', '--target', '--platform', 'linux/amd64'], '');
+  assert.equal(differentArch.status, 1);
+  assert.equal(JSON.parse(differentArch.stdout).architecture, 'unverified');
+
+  const structured = run(['train', '--json', '--state', state, '--article', training, '--prompt=--help']);
+  assert.equal(structured.status, 0, structured.stderr);
+  const launched = JSON.parse(structured.stdout);
+  assert.equal(launched.status, 'completed');
+  assert.equal((await readFile(launched.run_record, 'utf8')).includes(launched.session), true);
+  assert.equal(parseSession(await readFile(launched.session_file, 'utf8')).header.id, launched.session);
+  assert.match(structured.stderr, /Pi session:/);
+  assert.match(structured.stderr, /DEEPSEEK_API_KEY/);
+
   const base = start('train', training, ['--model', 'deepseek/fixture']);
   const record = path.join(state, 'sessions', base.id, 'pi.jsonl');
   const metadata = path.join(path.dirname(record), 'run.json');
@@ -160,7 +293,7 @@ console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--
   await mkdir(relocated);
   await cp(path.join(state, 'checkpoints'), path.join(relocated, 'checkpoints'), { recursive: true });
   for (const [directory, runState] of [[first, state], [second, relocated]]) {
-    const mode = directory === first ? [] : ['--prompt', 'Work on the second article.'];
+    const mode = directory === first ? [] : ['--prompt=--help'];
     const newTask = start('run', directory, ['--name', 'editor-v1', ...mode], runState);
     assert.equal(newTask.interactive, directory === first);
     assert.equal(newTask.cwd, '/work/relay/reading-lab');
@@ -169,6 +302,11 @@ console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--
     assert.deepEqual(newTask.volumes.find(row => row[1] === '/work/article'), [directory, '/work/article', 'rw']);
     assert.equal(newTask.volumes.find(row => row[1].endsWith('/content'))[2], 'ro');
     assert.equal(await readFile(path.join(directory, 'output'), 'utf8'), newTask.id);
+    if (directory === second) {
+      const sessionFile = path.join(runState, 'sessions', newTask.id, 'pi.jsonl');
+      const { entries } = parseSession(await readFile(sessionFile, 'utf8'));
+      assert.equal(entries.find(entry => entry.id === 'new-task').message.content, '--help');
+    }
     const metrics = result(['metrics', '--session', path.join(runState, 'sessions', newTask.id, 'pi.jsonl')]);
     assert.equal(metrics.requests.length, 1);
     assert.equal(metrics.tokens.input, 4);
@@ -189,11 +327,13 @@ console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--
   await writeFile(path.join(checkpoint.checkpoint, 'session.jsonl'), 'changed');
   assert.match(run(args).stderr, /does not match its manifest/);
 
-  const config = path.join(home, 'agent-lab.json');
+  const config = path.join(home, 'practicum.json');
+  const legacyConfig = path.join(home, 'agent-lab.json');
   const sample = new URL('../projects/file-inventory.json', import.meta.url);
   const inventory = JSON.parse(await readFile(sample, 'utf8'));
   inventory.model = 'deepseek/fixture';
   inventory.sharedDirectory = 'training';
+  await writeFile(legacyConfig, '{}');
   await writeFile(config, JSON.stringify(inventory));
   for (const directory of [first, second]) await writeFile(path.join(directory, 'input.txt'), 'item.txt');
   for (const directory of [first, second]) {
@@ -352,6 +492,9 @@ console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--
   }
   assert.notEqual(await readFile(path.join(first, 'output'), 'utf8'), await readFile(path.join(second, 'output'), 'utf8'));
   assert.match(run(['train', '--task', first, '--model', 'deepseek/other']).stderr, /model in the project/);
+  await writeFile(legacyConfig, JSON.stringify(inventory));
+  await rm(config);
+  assert.equal(result(['train', '--state', state, '--task', first]).cwd, '/work/task');
   inventory.taskPath = '/work/sessions/tasks';
   await writeFile(config, JSON.stringify(inventory));
   assert.match(run(['train', '--task', first]).stderr, /mount paths must not overlap/);
