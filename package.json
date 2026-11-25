@@ -1,0 +1,8 @@
+{
+  "name": "agent-training-lab",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "node": ">=24" },
+  "scripts": { "test": "node --test" },
+  "bin": { "agent-lab": "bin/lab.mjs" }
+}

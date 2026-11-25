@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { measureSession, observeTurn, parseSession, selectBranch } from '../lib/session.mjs';
+
+const cli = fileURLToPath(new URL('../bin/lab.mjs', import.meta.url));
+
+test('a frozen snapshot contains the selected ancestry and excludes other branches', () => {
+  const header = { type: 'session', version: 3, id: 'training' };
+  const entry = (id, parentId, role, content) => ({
+    type: 'message', id, parentId, message: { role, content, ...(role === 'assistant' ? { stopReason: 'stop' } : {}) },
+  });
+  const entries = [
+    entry('start', null, 'user', 'Explain the example'),
+    entry('initial', 'start', 'assistant', 'First attempt'),
+    entry('rejected', 'initial', 'user', 'Abandoned branch'),
+    entry('accepted', 'initial', 'user', 'Approved guidance'),
+    entry('done', 'accepted', 'assistant', 'Ready for new articles'),
+    entry('later', 'done', 'user', 'Do not freeze this task'),
+  ];
+  const snapshot = parseSession(selectBranch({ header, entries }, 'done'));
+  assert.deepEqual(snapshot.entries.map(item => item.id), ['start', 'initial', 'accepted', 'done']);
+  assert.throws(() => selectBranch({ header, entries }, 'later'), /completed assistant/);
+});
+
+test('observe follows the selected branch and includes visible tool interactions', () => {
+  const header = { type: 'session', version: 3, id: 'training' };
+  const message = (id, parentId, role, content, properties = {}) =>
+    ({ type: 'message', id, parentId, message: { role, content, ...properties } });
+  const answer = (id, parentId) => message(id, parentId, 'assistant', [
+    { type: 'thinking', thinking: 'internal' }, { type: 'text', text: 'Visible answer' },
+  ], { stopReason: 'stop' });
+  const entries = [
+    message('teacher', null, 'user', 'Read the article'),
+    message('tool', 'teacher', 'assistant', [
+      { type: 'toolCall', id: 'call', name: 'read', arguments: { path: 'source.md' } },
+    ], { stopReason: 'toolUse' }),
+    message('result', 'tool', 'toolResult', [{ type: 'text', text: 'Article body' }],
+      { toolCallId: 'call', toolName: 'read', isError: false }),
+    answer('final', 'result'),
+    message('other', 'final', 'user', 'Abandoned branch'),
+    answer('other-final', 'other'),
+    message('retry', 'final', 'user', 'Add missing context'),
+  ];
+  const text = [header, ...entries].map(row => JSON.stringify(row)).join('\n');
+  const source = parseSession(text + '\n{"type":', { live: true });
+  assert.equal(observeTurn(source).status, 'pending');
+  assert.equal(observeTurn(source).previous_turn, 'teacher');
+  const turn = observeTurn(source, 'teacher');
+  assert.equal(turn.candidate_entry, 'final');
+  assert.deepEqual(turn.events.map(event => event.entry), ['teacher', 'tool', 'result', 'final']);
+  assert.deepEqual(turn.events[1].content[0], { type: 'tool_call', id: 'call', name: 'read', arguments: { path: 'source.md' } });
+  assert.equal(turn.events[2].tool_call, 'call');
+  assert.deepEqual(turn.events[3].content, [{ type: 'text', text: 'Visible answer' }]);
+});
+
+test('metrics report provider usage and preserve missing costs as null', () => {
+  const report = measureSession({ header: { id: 'one' }, entries: [
+    { id: 'a', message: { role: 'assistant', model: 'fixture', usage: { input: 31, output: 8, cacheRead: 12, cost: { total: 0.02 } } } },
+    { id: 'b', message: { role: 'assistant', model: 'fixture', usage: { input: 19, output: 4 } } },
+  ] });
+  assert.deepEqual(report.tokens, { input: 50, output: 12, cache_read: 12, cache_write: 0 });
+  assert.equal(report.reported_cost, null);
+  assert.equal(report.requests.length, 2);
+});
+
+test('launcher evaluates, freezes and transfers only the approved training branch', async t => {
+  const home = await realpath(await mkdtemp(path.join(os.tmpdir(), 'agent lab test ')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const state = path.join(home, 'state');
+  const bin = path.join(home, 'bin');
+  await mkdir(bin);
+  await writeFile(path.join(bin, 'podman'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const a = process.argv.slice(2);
+const store = process.env.LAB_TEST_STORE;
+const installed = store ? (fs.existsSync(store) && fs.readFileSync(store, 'utf8')) : process.env.LAB_TEST_IMAGE;
+if (a[0] === 'image') {
+ if (a[1] === 'exists') process.exit(installed ? 0 : 1);
+ if (!installed) process.exit(125);
+ console.log(installed); process.exit(0);
+}
+if (a[0] === 'save') {
+ fs.writeFileSync(a[a.indexOf('--output') + 1], installed);
+ process.exit(0);
+}
+if (a[0] === 'load') {
+ fs.writeFileSync(store, fs.readFileSync(a[a.indexOf('--input') + 1]));
+ process.exit(0);
+}
+const volumes = a.flatMap((option, i) => option === '--volume' ? [a[i + 1].split(':')] : []);
+const volume = target => volumes.find(row => row[1] === target);
+const value = key => a.includes(key) ? a[a.indexOf(key) + 1] : null;
+const id = value('--session-id');
+const prompt = value('--');
+if (prompt === 'trial crash') process.exit(1);
+const source = volume('/work/checkpoint.jsonl');
+const logfile = path.join(volume('/work/sessions')[0], 'pi.jsonl');
+const resume = !source && fs.existsSync(logfile);
+const session = source || resume ? fs.readFileSync(source ? source[0] : logfile, 'utf8').trim().split('\\n').map(JSON.parse) : [];
+if (!session.length) {
+ session.push({type:'session',version:3,id,cwd:value('--workdir')});
+ session.push({type:'message',id:'teacher',parentId:null,message:{role:'user',content:value('--') || 'Initial task'}});
+ session.push({type:'message',id:'turn',parentId:'teacher',message:{role:'assistant',stopReason:'stop',provider:'deepseek',model:'fixture',content:'Training complete',usage:{input:10,cacheRead:0}}});
+} else if (resume) {
+ session.push({type:'message',id:'feedback',parentId:'turn',message:{role:'user',content:value('--')}});
+ session.push({type:'message',id:'revision',parentId:'feedback',message:{role:'assistant',stopReason:'stop',provider:'deepseek',model:'fixture',content:'Revised response'}});
+} else {
+ session[0].id = id;
+ session.push({type:'message',id:'new-task',parentId:session.at(-1).id,message:{role:'user',content:prompt || 'A separate task'}});
+ session.push({type:'message',id:'task',parentId:'new-task',message:{role:'assistant',stopReason:'stop',usage:{input:4,cacheRead:8}}});
+}
+fs.writeFileSync(path.join(volume('/work/sessions')[0], 'pi.jsonl'), session.map(entry => JSON.stringify(entry)).join('\\n') + '\\n');
+fs.writeFileSync(path.join((volume('/work/article') ?? volume('/work/task'))[0], 'output'), id);
+if (prompt?.startsWith('trial')) {
+ fs.writeFileSync(path.join(volume('/work/task')[0], 'output.json'), prompt === 'trial good' ? '{"inventory":["item.txt"]}' : 'bad json');
+}
+console.log(JSON.stringify({id, cwd:value('--workdir'), volumes, model:value('--model'),
+ tools:value('--tools'), system:value('--system-prompt'), skill:value('--skill'),
+ isolation:['--no-context-files','--no-skills','--no-extensions','--no-approve'].every(flag => a.includes(flag)),
+ credentials:a.flatMap((option,i)=>option==='--env'?[a[i+1]]:[]), fork:a.includes('--fork'), interactive:a.includes('--interactive')}));
+`, { mode: 0o755 });
+  const article = async name => {
+    const dir = path.join(home, name);
+    await mkdir(dir);
+    await writeFile(path.join(dir, 'source.md'), name);
+    await writeFile(path.join(dir, 'processed.json'), '{}');
+    return dir;
+  };
+  const [training, first, second] = await Promise.all(['training', 'host A', 'host B'].map(article));
+  const run = (args, image = 'sha256:fixture', store = '') => spawnSync(process.execPath, [cli, ...args], {
+    cwd: home, encoding: 'utf8',
+    env: { ...process.env, DEEPSEEK_API_KEY: 'fixture-secret', UNDECLARED_API_KEY: 'fixture', LAB_TEST_IMAGE: image, LAB_TEST_STORE: store, PATH: bin + path.delimiter + process.env.PATH },
+  });
+  const result = (args, store) => {
+    const response = run(args, undefined, store);
+    assert.equal(response.status, 0, response.stderr);
+    return JSON.parse(response.stdout);
+  };
+  const start = (command, directory, mode, runState = state) => result([
+    command, '--state', runState, '--shared', training, '--article', directory, ...mode,
+  ]);
+  const base = start('train', training, ['--model', 'deepseek/fixture']);
+  const record = path.join(state, 'sessions', base.id, 'pi.jsonl');
+  const metadata = path.join(path.dirname(record), 'run.json');
+  const previousMetadata = JSON.parse(await readFile(metadata, 'utf8'));
+  assert.equal(previousMetadata.profile, 'f2b3f46603763573ae09e6c0b40ef58437f3e78cabd8a802328b8d768dd17460');
+  delete previousMetadata.workdir;
+  await writeFile(metadata, JSON.stringify(previousMetadata));
+  const original = await readFile(record, 'utf8');
+  const checkpoint = result(['freeze', '--state', state, '--session', record, '--at', 'turn', '--name', 'editor-v1']);
+  assert.equal(await readFile(record, 'utf8'), original);
+  assert.equal(checkpoint.entry, 'turn');
+  const relocated = path.join(home, 'relocated state');
+  await mkdir(relocated);
+  await cp(path.join(state, 'checkpoints'), path.join(relocated, 'checkpoints'), { recursive: true });
+  for (const [directory, runState] of [[first, state], [second, relocated]]) {
+    const mode = directory === first ? [] : ['--prompt', 'Work on the second article.'];
+    const newTask = start('run', directory, ['--name', 'editor-v1', ...mode], runState);
+    assert.equal(newTask.interactive, directory === first);
+    assert.equal(newTask.cwd, '/work/relay/reading-lab');
+    assert.equal(newTask.model, base.model);
+    assert.equal(newTask.fork, true);
+    assert.deepEqual(newTask.volumes.find(row => row[1] === '/work/article'), [directory, '/work/article', 'rw']);
+    assert.equal(newTask.volumes.find(row => row[1].endsWith('/content'))[2], 'ro');
+    assert.equal(await readFile(path.join(directory, 'output'), 'utf8'), newTask.id);
+    const metrics = result(['metrics', '--session', path.join(runState, 'sessions', newTask.id, 'pi.jsonl')]);
+    assert.equal(metrics.requests.length, 1);
+    assert.equal(metrics.tokens.input, 4);
+    assert.equal(metrics.tokens.cache_read, 8);
+  }
+  assert.notEqual(await readFile(path.join(first, 'output'), 'utf8'), await readFile(path.join(second, 'output'), 'utf8'));
+  const args = ['run', '--state', state, '--shared', training, '--article', first, '--name', 'editor-v1'];
+  assert.match(run(args, 'sha256:changed').stderr, /same built image/);
+  const legacyBundle = path.join(home, 'legacy bundle');
+  result(['export', '--state', state, '--name', 'editor-v1', '--out', legacyBundle]);
+  const legacyDestination = path.join(home, 'legacy destination');
+  const legacyStore = path.join(home, 'legacy image store');
+  result(['import', '--state', legacyDestination, '--bundle', legacyBundle], legacyStore);
+  const legacyLaunch = result(['run', '--state', legacyDestination, '--name', 'editor-v1',
+    '--task', first, '--shared', training], legacyStore);
+  assert.equal(legacyLaunch.model, 'deepseek/fixture');
+  assert.equal(legacyLaunch.cwd, '/work/relay/reading-lab');
+  await writeFile(path.join(checkpoint.checkpoint, 'session.jsonl'), 'changed');
+  assert.match(run(args).stderr, /does not match its manifest/);
+
+  const config = path.join(home, 'agent-lab.json');
+  const sample = new URL('../projects/file-inventory.json', import.meta.url);
+  const inventory = JSON.parse(await readFile(sample, 'utf8'));
+  inventory.model = 'deepseek/fixture';
+  inventory.sharedDirectory = 'training';
+  await writeFile(config, JSON.stringify(inventory));
+  for (const directory of [first, second]) await writeFile(path.join(directory, 'input.txt'), 'item.txt');
+  for (const directory of [first, second]) {
+    await writeFile(path.join(directory, 'AGENTS.md'), 'Not a declared project instruction.');
+    const launch = result(['train', '--state', state, '--task', directory]);
+    assert.equal(launch.cwd, '/work/task');
+    assert.equal(launch.tools, 'read,write');
+    assert.equal(launch.skill, null);
+    assert.equal(launch.system, inventory.systemPrompt);
+    assert.equal(launch.isolation, true);
+    assert.deepEqual(launch.credentials, ['DEEPSEEK_API_KEY']);
+    assert.deepEqual(launch.volumes.find(row => row[1] === '/work/task'), [directory, '/work/task', 'rw']);
+    assert.deepEqual(launch.volumes.find(row => row[1] === '/work/shared'), [training, '/work/shared', 'ro']);
+    assert.equal(await readFile(path.join(directory, 'output'), 'utf8'), launch.id);
+    if (directory === first) {
+      const sessionOptions = ['--state', state, '--session', launch.id];
+      const seen = result(['observe', ...sessionOptions]);
+      assert.equal(seen.candidate_entry, 'turn');
+      const lock = path.join(state, 'sessions', launch.id + '.active');
+      await mkdir(lock);
+      assert.match(run(['resume', ...sessionOptions, '--prompt', 'Busy']).stderr, /active writer/);
+      assert.equal(result(['observe', ...sessionOptions]).candidate_entry, 'turn');
+      await rm(lock, { recursive: true });
+      const continued = result(['resume', ...sessionOptions, '--prompt', 'Make the context explicit']);
+      assert.equal(continued.id, launch.id);
+      const revised = result(['observe', ...sessionOptions]);
+      assert.equal(revised.previous_turn, 'teacher');
+      assert.equal(revised.events[0].content[0].text, 'Make the context explicit');
+      assert.equal(revised.candidate_entry, 'revision');
+      const marked = result(['candidate', ...sessionOptions]);
+      assert.equal(marked.entry, 'revision');
+      assert.equal(marked.source_session, launch.id);
+      assert.equal(JSON.parse(await readFile(marked.candidate, 'utf8')).sha256, marked.sha256);
+      assert.match(run(['candidate', ...sessionOptions, '--at', 'feedback']).stderr, /completed assistant/);
+      assert.match(run(['resume', ...sessionOptions, '--task', second]).stderr, /original task/);
+      const originalFile = path.join(state, 'sessions', launch.id, 'pi.jsonl');
+      const unchanged = await readFile(originalFile, 'utf8');
+      const evaluate = ['evaluate', ...sessionOptions, '--task', second, '--artifact', 'output.json'];
+      assert.match(run(['evaluate', ...sessionOptions, '--task', first, '--artifact', 'output.json']).stderr, /new task directory/);
+      assert.match(run(['evaluate', ...sessionOptions, '--task', second, '--artifact', '../output.json']).stderr, /relative to the task/);
+      const goodCandidate = await readFile(marked.candidate, 'utf8');
+      await writeFile(marked.candidate, JSON.stringify({ ...JSON.parse(goodCandidate), sha256: 'changed' }));
+      assert.match(run(evaluate).stderr, /no longer matches/);
+      await writeFile(marked.candidate, goodCandidate);
+
+      const failed = result([...evaluate, '--prompt', 'trial bad']);
+      const failedSession = ['--state', state, '--session', failed.id];
+      assert.match(run(['verdict', ...failedSession, '--result', 'pass']).stderr, /valid JSON/);
+      const rejected = result(['verdict', ...failedSession, '--result', 'fail', '--note', 'Fix the output format.']);
+      assert.equal(rejected.checks.artifact.ok, false);
+      assert.equal(rejected.result, 'fail');
+      assert.equal(rejected.candidate.entry, 'revision');
+      const passed = result([...evaluate, '--prompt', 'trial good']);
+      const passedSession = ['--state', state, '--session', passed.id];
+      assert.equal(result(['verdict', ...passedSession]).checks.artifact.ok, true);
+      await assert.rejects(readFile(path.join(state, 'sessions', passed.id, 'verdict.json')), { code: 'ENOENT' });
+      assert.notEqual(passed.id, launch.id);
+      assert.equal(passed.fork, true);
+      assert.equal(result(['observe', ...passedSession]).events[0].content[0].text, 'trial good');
+      const approved = result(['verdict', ...passedSession, '--result', 'pass']);
+      assert.equal(approved.candidate.source_session, launch.id);
+      assert.equal(approved.candidate.sha256, marked.sha256);
+      assert.equal(approved.checks.artifact.ok, true);
+      assert.ok(approved.checks.artifact.before_sha256);
+      assert.equal(JSON.parse(await readFile(approved.verdict, 'utf8')).result, 'pass');
+      assert.equal(await readFile(originalFile, 'utf8'), unchanged);
+      assert.equal(await readFile(marked.candidate, 'utf8'), goodCandidate);
+      assert.match(run(['freeze', ...passedSession, '--at', 'task', '--name', 'forbidden']).stderr, /training session/);
+      assert.match(run(['resume', ...passedSession, '--prompt', 'Coach this']).stderr, /fresh evaluation/);
+      const crashed = run([...evaluate, '--prompt', 'trial crash']);
+      const crashedId = /Pi session: (\S+)/.exec(crashed.stderr)[1];
+      const crashVerdict = result(['verdict', '--state', state, '--session', crashedId, '--result', 'fail']);
+      assert.equal(crashVerdict.checks.completed, false);
+      const accepted = ['freeze', '--state', state, '--verdict', approved.verdict, '--name', 'inventory-v1'];
+      assert.match(run(['freeze', '--state', state, '--verdict', rejected.verdict, '--name', 'rejected']).stderr, /passing verdict/);
+      assert.match(run([...accepted, '--at', 'revision']).stderr, /Omit --at/);
+
+      const later = [
+        { type: 'message', id: 'later-task', parentId: 'revision', message: { role: 'user', content: 'Later training question' } },
+        { type: 'message', id: 'later-reply', parentId: 'later-task', message: {
+          role: 'assistant', content: 'Later training reply', provider: 'deepseek', model: 'fixture', stopReason: 'stop',
+        } },
+      ];
+      await writeFile(originalFile, unchanged + later.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+      assert.equal(result(['candidate', ...sessionOptions]).entry, 'later-reply');
+      const changed = path.join(home, 'changed-verdict.json');
+      const receipt = JSON.parse(await readFile(approved.verdict, 'utf8'));
+      await writeFile(changed, JSON.stringify({ ...receipt, candidate: { ...receipt.candidate, sha256: 'changed' } }));
+      assert.match(run(['freeze', '--state', state, '--verdict', changed, '--name', 'changed']).stderr, /approved candidate/);
+      const frozen = result(accepted);
+      assert.equal(frozen.entry, 'revision');
+      assert.equal(frozen.sha256, approved.candidate.sha256);
+      assert.deepEqual(JSON.parse(await readFile(frozen.verdict, 'utf8')), receipt);
+      assert.match(run(accepted).stderr, /already exists/);
+      const migrated = path.join(home, 'state with separate sessions');
+      const separate = result(['freeze', '--state', migrated, '--verdict', approved.verdict, '--name', 'portable']);
+      assert.equal(separate.sha256, frozen.sha256);
+
+      const dispatch = ['run', '--state', state, '--name', 'inventory-v1', '--task', second, '--prompt', 'Production task'];
+      const dispatched = result(dispatch);
+      const dispatchedLog = parseSession(await readFile(path.join(state, 'sessions', dispatched.id, 'pi.jsonl'), 'utf8'));
+      assert.notEqual(dispatched.id, passed.id);
+      assert.deepEqual(dispatchedLog.entries.map(entry => entry.id), ['teacher', 'turn', 'feedback', 'revision', 'new-task', 'task']);
+      await writeFile(frozen.verdict, JSON.stringify({ ...receipt, result: 'fail' }));
+      assert.match(run(dispatch).stderr, /verdict does not match/);
+      await cp(approved.verdict, frozen.verdict);
+      const bundle = path.join(home, 'exported version');
+      const exported = result(['export', '--state', state, '--name', 'inventory-v1', '--out', bundle]);
+      assert.equal(exported.bundle, bundle);
+      assert.equal(exported.image, frozen.image);
+      const projectText = await readFile(path.join(bundle, 'project.json'), 'utf8');
+      assert.equal(JSON.parse(projectText).sharedDirectory, undefined);
+      assert.doesNotMatch(projectText, /host A|fixture-secret/);
+      assert.match(run(['export', '--state', state, '--name', 'inventory-v1', '--out', bundle]).stderr, /already exists/);
+
+      const destination = path.join(home, 'destination');
+      await mkdir(destination);
+      const incoming = path.join(destination, 'incoming');
+      await cp(bundle, incoming, { recursive: true });
+      const archive = path.join(incoming, 'image.tar');
+      const targetState = path.join(destination, 'fresh state');
+      const targetStore = path.join(destination, 'image store');
+      const importing = ['import', '--state', targetState, '--bundle', incoming];
+      await writeFile(archive, 'corrupt');
+      assert.match(run(importing, undefined, targetStore).stderr, /archive does not match/);
+      await cp(path.join(bundle, 'image.tar'), archive);
+      await writeFile(targetStore, 'another-image');
+      assert.match(run(importing, undefined, targetStore).stderr, /tag is already in use/);
+      assert.equal(await readFile(targetStore, 'utf8'), 'another-image');
+      await rm(targetStore);
+      await writeFile(path.join(incoming, 'project.json'), '{"model":"changed"}');
+      assert.match(run(importing, undefined, targetStore).stderr, /project does not match/);
+      await cp(path.join(bundle, 'project.json'), path.join(incoming, 'project.json'));
+
+      const imported = result(importing, targetStore);
+      assert.equal(imported.image, frozen.image);
+      assert.equal(await readFile(targetStore, 'utf8'), frozen.image);
+      assert.equal(await readFile(path.join(imported.checkpoint, 'verdict.json'), 'utf8'), await readFile(approved.verdict, 'utf8'));
+      assert.match(run(importing, undefined, targetStore).stderr, /already exists/);
+
+      const task = path.join(destination, 'new task');
+      const library = path.join(destination, 'local library');
+      await mkdir(task);
+      await mkdir(library);
+      await writeFile(path.join(task, 'input.txt'), 'another.txt');
+      await writeFile(config, '{}');
+      const importedRun = ['run', '--state', targetState, '--name', 'inventory-v1', '--task', task, '--prompt', 'Destination task'];
+      assert.match(run(importedRun, undefined, targetStore).stderr, /Pass --shared/);
+      const remote = result([...importedRun, '--shared', library], targetStore);
+      const remoteLog = parseSession(await readFile(path.join(targetState, 'sessions', remote.id, 'pi.jsonl'), 'utf8'));
+      assert.notEqual(remote.id, dispatched.id);
+      assert.deepEqual(remoteLog.entries.slice(0, -2), dispatchedLog.entries.slice(0, -2));
+      assert.equal(await readFile(path.join(task, 'output'), 'utf8'), remote.id);
+      await writeFile(config, JSON.stringify(inventory));
+    }
+  }
+  assert.notEqual(await readFile(path.join(first, 'output'), 'utf8'), await readFile(path.join(second, 'output'), 'utf8'));
+  assert.match(run(['train', '--task', first, '--model', 'deepseek/other']).stderr, /model in the project/);
+  inventory.taskPath = '/work/sessions/tasks';
+  await writeFile(config, JSON.stringify(inventory));
+  assert.match(run(['train', '--task', first]).stderr, /mount paths must not overlap/);
+});
