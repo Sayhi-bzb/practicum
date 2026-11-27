@@ -203,6 +203,16 @@ if (a[0] === 'load') {
 const volumes = a.flatMap((option, i) => option === '--volume' ? [a[i + 1].split(':')] : []);
 const volume = target => volumes.find(row => row[1] === target);
 const value = key => a.includes(key) ? a[a.indexOf(key) + 1] : null;
+if (a.includes('--entrypoint')) {
+ const task = volume('/work/article')[0];
+ if (fs.existsSync(path.join(task, 'smoke-denied'))) {
+   console.error('cat: ../docs/product-handbook.md: Permission denied');
+   process.exit(17);
+ }
+ console.log(JSON.stringify({entrypoint:value('--entrypoint'),cwd:value('--workdir'),volumes,
+   keepId:a.includes('--userns=keep-id'),offline:a.includes('--network=none'),credentials:a.includes('--env')}));
+ process.exit(0);
+}
 const id = value('--session-id');
 const prompt = value('--');
 if (prompt === 'trial crash') process.exit(1);
@@ -259,6 +269,27 @@ if (a.includes('--mode')) {
   const preflight = result(['doctor']);
   assert.equal(preflight.ok, true);
   assert.equal(preflight.image.platform, 'linux/arm64');
+  assert.equal(preflight.smoke, undefined);
+  const smokeArgs = ['doctor', '--task', first, '--shared', training];
+  const smoke = run(smokeArgs);
+  assert.equal(smoke.status, 0, smoke.stderr);
+  assert.equal(JSON.parse(smoke.stdout).smoke.status, 'passed');
+  const probe = JSON.parse(smoke.stderr);
+  assert.equal(probe.entrypoint, '/bin/sh');
+  assert.equal(probe.cwd, '/work/relay/reading-lab');
+  assert.equal(probe.keepId, true);
+  assert.equal(probe.offline, true);
+  assert.equal(probe.credentials, false);
+  assert.deepEqual(probe.volumes.find(row => row[1] === '/work/article'), [first, '/work/article', 'rw']);
+  assert.deepEqual(probe.volumes.find(row => row[1] === '/work/relay/reading-lab/content'),
+    [training, '/work/relay/reading-lab/content', 'ro']);
+  await assert.rejects(realpath(probe.volumes.find(row => row[1] === '/work/sessions')[0]), { code: 'ENOENT' });
+  await writeFile(path.join(first, 'smoke-denied'), '');
+  const denied = run(smokeArgs);
+  assert.equal(denied.status, 1);
+  assert.equal(JSON.parse(denied.stdout).smoke.status, 'failed');
+  assert.match(denied.stderr, /Permission denied/);
+  assert.equal(result(['doctor']).ok, true);
   const destination = run(['doctor', '--target', '--platform', 'linux/arm64'], '');
   assert.equal(destination.status, 0, destination.stderr);
   assert.equal(JSON.parse(destination.stdout).architecture, 'native');
@@ -371,6 +402,29 @@ if (a.includes('--mode')) {
       assert.match(run(['resume', ...sessionOptions, '--task', second]).stderr, /original task/);
       const originalFile = path.join(state, 'sessions', launch.id, 'pi.jsonl');
       const unchanged = await readFile(originalFile, 'utf8');
+      const originalOutput = await readFile(path.join(first, 'output'), 'utf8');
+      const retry = ['retry', ...sessionOptions, '--turn', revised.turn];
+      const replayed = result([...retry, '--task', second, '--json']);
+      assert.notEqual(replayed.session, launch.id);
+      const replay = parseSession(await readFile(replayed.session_file, 'utf8'));
+      assert.deepEqual(replay.entries.map(entry => entry.id), ['teacher', 'turn', 'new-task', 'task']);
+      assert.equal(replay.entries[2].message.content, 'Make the context explicit');
+      const retryRun = JSON.parse(await readFile(replayed.run_record, 'utf8'));
+      assert.deepEqual(retryRun.retry, { source_session: launch.id, turn: 'feedback' });
+      assert.equal(retryRun.task, second);
+      assert.equal(await readFile(path.join(second, 'output'), 'utf8'), replayed.session);
+      assert.equal(await readFile(path.join(first, 'output'), 'utf8'), originalOutput);
+      assert.equal(retryRun.inheritedEntries, 2);
+      const rephrased = result([...retry, '--task', second, '--prompt', 'Start with the database query', '--json']);
+      assert.notEqual(rephrased.session, replayed.session);
+      const retried = result(['observe', '--session', rephrased.session_file, '--view', 'overview']);
+      assert.equal(retried.instruction.preview, 'Start with the database query');
+      const fresh = result(['retry', ...sessionOptions, '--turn', 'teacher', '--task', second, '--json']);
+      assert.equal(JSON.parse(await readFile(fresh.run_record, 'utf8')).inheritedEntries, 0);
+      assert.match(run(['retry', ...sessionOptions, '--turn', 'revision']).stderr, /user turn ID/);
+      assert.match(run([...retry, '--task', second], 'sha256:changed').stderr, /same built image/);
+      assert.equal(await readFile(originalFile, 'utf8'), unchanged);
+      assert.equal(await readFile(marked.candidate, 'utf8').then(JSON.parse).then(record => record.entry), 'revision');
       const evaluate = ['evaluate', ...sessionOptions, '--task', second, '--artifact', 'output.json'];
       assert.match(run(['evaluate', ...sessionOptions, '--task', first, '--artifact', 'output.json']).stderr, /new task directory/);
       assert.match(run(['evaluate', ...sessionOptions, '--task', second, '--artifact', '../output.json']).stderr, /relative to the task/);

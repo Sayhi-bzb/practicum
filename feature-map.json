@@ -12,6 +12,7 @@
       "name": "带教",
       "features": {
         "student_session": { "name": "学生会话" },
+        "revision": { "name": "回滚与纠错" },
         "candidate": { "name": "候选位置" }
       }
     },

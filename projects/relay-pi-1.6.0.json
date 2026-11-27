@@ -10,5 +10,6 @@
   "tools": ["read", "bash", "edit", "write"],
   "skills": ["/work/relay/.agents/skills/relay/SKILL.md"],
   "systemPrompt": "You are an editorial agent working on Relay article drafts. Follow the user’s instructions for this task.",
-  "appendSystemPrompt": "Use the Relay CLI to inspect the active article workspace and save its reading views."
+  "appendSystemPrompt": "Use the Relay CLI to inspect the active article workspace and save its reading views.",
+  "smoke": ["/bin/sh", "-ec", "for file in ../.agents/skills/relay/SKILL.md ../docs/product-handbook.md ../docs/processing-blueprint.md docs/content-style.md docs/comprehension-cases.md; do cat -- \"$file\" >/dev/null; done\nrelay read --unit article --json >/dev/null\nprobe=$(mktemp /work/article/.practicum-smoke.XXXXXX)\ntrap 'rm -f -- \"$probe\"' EXIT\nprintf ok > \"$probe\""]
 }

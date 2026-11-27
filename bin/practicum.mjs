@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Command, InvalidArgumentError, Option } from 'commander';
-import { digest, encode, measureSession, observeTurn, observeView, parseSession, readJson, selectBranch } from '../lib/session.mjs';
+import { digest, encode, measureSession, observeTurn, observeView, parseSession, readJson, retryBranch, selectBranch } from '../lib/session.mjs';
 import { loadProject } from '../lib/profile.mjs';
 import { artifactSpec, checkArtifact, readArtifact } from '../lib/evaluation.mjs';
 import { bundleRecord, fileDigest, readCheckpoint, readPackagedProject, verifyCheckpointProject, writeCheckpointFiles } from '../lib/transfer.mjs';
@@ -143,6 +143,29 @@ async function markCandidate({ session, at, state }) {
   process.stdout.write(encode({ candidate: target, ...manifest }));
 }
 
+async function retryTraining({ session, turn, task, prompt, state, json }) {
+  const { file } = await readManagedSession(session, state);
+  await withSessionLock(path.dirname(file), async () => {
+    const { source, metadata } = await readManagedSession(file, state);
+    if (metadata.evaluation || metadata.checkpoint) throw new Error('Retry a turn from a training session.');
+    const branch = await retryBranch(source, turn, prompt);
+    const parent = { metadata, turn, inheritedEntries: branch.inheritedEntries };
+    if (!branch.snapshot) {
+      await launch({ task, state, json, prompt: branch.prompt, retry: parent });
+      return;
+    }
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    const temporary = await mkdtemp(path.join(state, 'retry-'));
+    try {
+      const seed = path.join(temporary, 'session.jsonl');
+      await writeFile(seed, branch.snapshot, { mode: 0o600 });
+      await launch({ task, state, json, prompt: branch.prompt, retry: { ...parent, seed } });
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  });
+}
+
 async function evaluate({ session, state, artifact, format, ...options }) {
   const { file, source, metadata } = await readManagedSession(session, state);
   if (metadata.evaluation) throw new Error('Evaluate a marked training session.');
@@ -232,7 +255,8 @@ async function freeze({ session, at, verdict: verdictPath, name, state }) {
   process.stdout.write(encode({ checkpoint: target.folder, verdict: receipt ? target.receipt : undefined, ...manifest }));
 }
 
-async function doctor({ project, target, platform }) {
+async function doctor({ project, target, platform, task, shared }) {
+  if (shared !== undefined && task === undefined) throw new Error('Pass --task when using --shared with doctor.');
   const config = await loadProject(project);
   const missingCredentials = config.credentials.filter(name => !process.env[name]?.trim());
   const problems = [];
@@ -275,11 +299,40 @@ async function doctor({ project, target, platform }) {
     problems.push(error.message);
   }
 
+  let smoke;
+  if (task !== undefined) {
+    smoke = { status: 'skipped' };
+    if (image?.id && architecture !== 'unverified' && (!platform || image.platform === platform)) {
+      try {
+        await doctorSmoke(config, image.id, task, shared ?? config.shared);
+        smoke = { status: 'passed' };
+      } catch (error) {
+        smoke = { status: 'failed', error: error.message };
+        problems.push(`Container smoke check failed: ${error.message}`);
+      }
+    }
+  }
+
   process.stdout.write(encode({
     ok: problems.length === 0, node: process.versions.node, runtime, image: { reference: config.image, ...image },
-    target_platform: platform ?? image?.platform, architecture, missing_credentials: missingCredentials, problems,
+    target_platform: platform ?? image?.platform, architecture, missing_credentials: missingCredentials, smoke, problems,
   }));
   if (problems.length) process.exitCode = 1;
+}
+
+async function doctorSmoke(config, image, task, shared) {
+  if (!config.smoke) throw new Error('The project configuration does not define smoke.');
+  if (shared && !config.sharedPath) throw new Error('Set sharedPath in the project before mounting shared files.');
+  const [workspace, library] = await Promise.all([directory(task), shared && directory(shared)]);
+  const sessions = await mkdtemp(path.join(os.tmpdir(), 'practicum-smoke-'));
+  try {
+    const [command, ...args] = config.smoke;
+    await podman(['run', '--rm', '--pull=never', '--network=none',
+      ...taskContainerArgs(config, workspace, library, sessions),
+      '--entrypoint', command, image, ...args], { outputToStderr: true });
+  } finally {
+    await rm(sessions, { recursive: true, force: true });
+  }
 }
 
 async function inspectImage(image) {
@@ -413,6 +466,13 @@ function mount(source, target, mode) {
   return ['--volume', `${source}:${target}:${mode}`];
 }
 
+function taskContainerArgs(config, workspace, library, sessions) {
+  return ['--userns=keep-id', '--workdir', config.workdir,
+    ...mount(workspace, config.taskPath, 'rw'),
+    ...mount(sessions, '/work/sessions', 'rw'),
+    ...(library ? mount(library, config.sharedPath, 'ro') : [])];
+}
+
 async function withSessionLock(sessions, work) {
   const lock = sessions + '.active';
   await mkdir(lock, { mode: 0o700 }).catch(error => {
@@ -473,14 +533,14 @@ function productionEvents() {
   };
 }
 
-async function launch({ article, task, shared, model, state, prompt, name, role, project, session: reference, trial, json }) {
+async function launch({ article, task, shared, model, state, prompt, name, role, project, session: reference, trial, retry, json }) {
   if (article && task) throw new Error('Pass only one of --task and --article.');
   const previous = reference && await readManagedSession(reference, state);
   const saved = previous?.metadata;
   if (saved?.checkpoint) throw new Error('Start a new run from the recorded version to retry production work.');
   if (saved?.evaluation) throw new Error('Start a fresh evaluation to retry a trial.');
-  const origin = saved ?? trial?.metadata;
-  const location = task ?? article ?? saved?.task;
+  const origin = saved ?? trial?.metadata ?? retry?.metadata;
+  const location = task ?? article ?? saved?.task ?? retry?.metadata.task;
   if (!location) throw new Error('Pass --task or --article.');
   const active = role && await readRole(state, role);
   name ??= active?.checkpoint.name;
@@ -497,7 +557,7 @@ async function launch({ article, task, shared, model, state, prompt, name, role,
   if (model && !config.legacy && model !== config.model) {
     throw new Error('Set the model in the project configuration.');
   }
-  model = saved?.model ?? model ?? config.model;
+  model = saved?.model ?? retry?.metadata.model ?? model ?? config.model;
   shared ??= origin && Object.hasOwn(origin, 'shared') ? origin.shared : config.shared;
   if (!shared && packaged?.bundle.requires_shared) throw new Error('Pass --shared for this imported checkpoint.');
   if (shared && !config.sharedPath) throw new Error('Set sharedPath in the project before mounting shared files.');
@@ -509,7 +569,7 @@ async function launch({ article, task, shared, model, state, prompt, name, role,
   await Promise.all(config.requiredFiles.map(file => stat(path.join(workspace, file))));
   const imageId = await inspectImage(config.image);
   const { profile: profileHash, workdir } = config;
-  let seed, inheritedEntries = 0;
+  let seed = retry?.seed, inheritedEntries = retry?.inheritedEntries ?? 0;
   let evaluation;
   if (checkpoint || trial) {
     const manifest = checkpoint ? checkpoint.manifest : trial.manifest;
@@ -527,19 +587,16 @@ async function launch({ article, task, shared, model, state, prompt, name, role,
     }
   }
 
-  if (saved && (saved.image !== imageId || saved.profile !== profileHash)) {
-    throw new Error('Resume requires the same built image and Pi launch profile used to start the session.');
+  if ((saved || retry) && (origin.image !== imageId || origin.profile !== profileHash)) {
+    throw new Error('Resume and retry require the same built image and Pi launch profile used to start the session.');
   }
   const session = saved?.session ?? randomUUID();
   const sessions = previous ? path.dirname(previous.file) : path.join(state, 'sessions', session);
-  const args = ['run', '--rm', '--userns=keep-id', '--workdir', workdir,
-    ...mount(workspace, config.taskPath, 'rw'),
-    ...mount(sessions, '/work/sessions', 'rw')];
+  const args = ['run', '--rm', ...taskContainerArgs(config, workspace, library, sessions)];
   if (prompt === undefined) {
     args.push('--interactive');
     if (process.stdin.isTTY && (json ? process.stderr.isTTY : process.stdout.isTTY)) args.push('--tty');
   }
-  if (library) args.push(...mount(library, config.sharedPath, 'ro'));
   for (const key of config.credentials) {
     if (process.env[key]) args.push('--env', key);
   }
@@ -552,6 +609,7 @@ async function launch({ article, task, shared, model, state, prompt, name, role,
   const recordPath = path.join(sessions, 'run.json');
   const run = { session, model, image: imageId, profile: profileHash, workdir,
     project: config.legacy ? null : config.filename, task: workspace, shared: library || null, inheritedEntries, evaluation };
+  if (retry) run.retry = { source_session: origin.session, turn: retry.turn };
   if (selected) Object.assign(run, { checkpoint: selected, role, status: 'running', started_at: new Date().toISOString() });
   if (!previous) {
     await mkdir(sessions, { recursive: true, mode: 0o700 });
@@ -650,6 +708,8 @@ async function main() {
   command('doctor', 'Check the current host before training or importing a checkpoint')
     .option('--project <file>', 'Project configuration')
     .option('--target', 'Allow an absent image on the import destination')
+    .addOption(new Option('--task <directory>', 'Run the project smoke check with this task').argParser(nonblank).conflicts('target'))
+    .option('--shared <directory>', 'Override the shared read-only directory for the smoke check', nonblank)
     .option('--platform <os/arch>', 'Image platform from the source check', value => {
       if (!/^linux\/[a-z0-9]+$/u.test(value)) throw new InvalidArgumentError('Expected linux/<architecture>.');
       return value;
@@ -668,6 +728,13 @@ async function main() {
   task('resume', 'Continue a training session')
     .requiredOption('--session <id-or-path>', 'Training session ID or JSONL path', nonblank)
     .action(launch);
+  stateful('retry', 'Start a new training session from before a user turn')
+    .requiredOption('--session <id-or-path>', 'Training session ID or JSONL path', nonblank)
+    .requiredOption('--turn <entry>', 'User turn ID from observe', nonblank)
+    .option('--task <directory>', 'Prepared task directory for the retry', nonblank)
+    .option('--prompt <text>', 'Replacement instruction for the selected turn', nonblank)
+    .option('--json', 'Print the new run record reference as JSON')
+    .action(retryTraining);
   stateful('observe', 'Show the visible events of a turn')
     .requiredOption('--session <id-or-path>', 'Session ID or JSONL path', nonblank)
     .option('--turn <entry>', 'Entry ID of the turn to show')

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { digest, parseSession, selectBranch } from '../lib/session.mjs';
+import { digest, parseSession, retryBranch, selectBranch } from '../lib/session.mjs';
 
 const exec = promisify(execFile);
 const pi = process.env.PI_TEST_BIN;
@@ -112,6 +112,21 @@ test('native Pi resumes training and launches from the formally frozen candidate
   assert.deepEqual(observed.events.map(event => event.role), ['user', 'assistant', 'tool_result', 'assistant']);
   assert.equal(observed.events[1].content[0].arguments.path, 'fixture.txt');
   assert.match(observed.events[2].content[0].text, /Visible article background/);
+
+  const retry = await retryBranch(resumed, observed.turn, 'Start with a concrete database query.');
+  assert.equal(retry.inheritedEntries, inherited.length);
+  assert.equal(retry.snapshot, snapshot);
+  const retrySeed = path.join(root, 'retry.jsonl');
+  await writeFile(retrySeed, retry.snapshot);
+  const retryRun = await launch('retry', retry.prompt, retrySeed);
+  assert.notEqual(retryRun.header.id, resumed.header.id);
+  assert.deepEqual(requests.at(-1).messages.slice(0, -1), requests[1].messages.slice(0, -1));
+  assert.equal(requests.at(-1).messages.at(-1).content[0].text, retry.prompt);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /Here is my feedback|Visible article background/);
+
+  await launch('training', 'Apply the same judgment to a second section.', undefined, original.header.id);
+  assert.match(JSON.stringify(requests.at(-1).messages), /Here is my feedback/);
+  assert.match(JSON.stringify(requests.at(-1).messages), /Visible article background/);
 
   const evaluated = await launch('evaluation', 'This is a held-out task.', checkpoint);
   const model = 'local-fixture/fixture', image = 'fixture-image', profile = 'fixture-profile';
